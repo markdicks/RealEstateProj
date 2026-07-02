@@ -1,0 +1,8 @@
+node_modules/
+npm-debug.log*
+.env
+data/*.json
+data/*.tmp
+*.log
+.vs/
+.ignored/
