@@ -22,10 +22,10 @@ Use a Render Web Service.
 - Runtime: Node
 - Build command: leave blank or use `npm install`
 - Start command: `npm start`
-- Environment variable: `DATA_DIR=/var/data`
-- Add a persistent disk mounted at `/var/data`
+- For persistent accounts/bookings: add a persistent disk mounted at `/var/data`, then set `DATA_DIR=/var/data`
+- For a free/no-disk test deploy: leave `DATA_DIR` unset, or let the app fall back to temporary storage
 
-The app writes the database to `realestate.db.json` inside `DATA_DIR`. Without a Render persistent disk, file data can be lost during deploys or service restarts.
+The app writes the database to `realestate.db.json` inside `DATA_DIR`. If `DATA_DIR=/var/data` is set without a Render disk mounted at `/var/data`, Render can return `EACCES: permission denied, mkdir '/var/data'`. The app will now fall back to a temporary writable folder so the site can still boot, but accounts and bookings will not survive deploys or restarts until a persistent disk is attached.
 
 ## Roles
 

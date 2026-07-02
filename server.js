@@ -4,12 +4,15 @@ const path = require("path");
 const crypto = require("crypto");
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, "data"));
-const DB_PATH = path.join(DATA_DIR, "realestate.db.json");
+const HOST = process.env.HOST || "0.0.0.0";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const FALLBACK_DATA_DIR = path.join(process.env.TMPDIR || process.env.TEMP || process.env.TMP || __dirname, "estateflow-data");
 
 const sessions = new Map();
+const storage = resolveStorage();
+const DATA_DIR = storage.dataDir;
+const DB_PATH = path.join(DATA_DIR, "realestate.db.json");
 
 function nowIso() {
   return new Date().toISOString();
@@ -19,8 +22,41 @@ function makeId(prefix) {
   return `${prefix}_${crypto.randomUUID()}`;
 }
 
+function testWritableDirectory(dataDir) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const testFile = path.join(dataDir, `.estateflow-write-test-${process.pid}`);
+  fs.writeFileSync(testFile, "ok");
+  fs.unlinkSync(testFile);
+}
+
+function resolveStorage() {
+  const requestedDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, "data"));
+
+  try {
+    testWritableDirectory(requestedDir);
+    return {
+      dataDir: requestedDir,
+      mode: process.env.DATA_DIR ? "configured DATA_DIR" : "local data directory"
+    };
+  } catch (error) {
+    const fallbackDir = path.resolve(FALLBACK_DATA_DIR);
+
+    try {
+      testWritableDirectory(fallbackDir);
+      console.warn(`DATA_DIR "${requestedDir}" is not writable (${error.code || error.message}).`);
+      console.warn(`Using temporary database directory "${fallbackDir}". Accounts and bookings will not survive Render restarts unless you add a persistent disk or choose a writable DATA_DIR.`);
+      return {
+        dataDir: fallbackDir,
+        mode: "temporary fallback"
+      };
+    } catch (fallbackError) {
+      throw new Error(`No writable database directory was found. DATA_DIR failed with "${error.message}" and fallback "${fallbackDir}" failed with "${fallbackError.message}".`);
+    }
+  }
+}
+
 function ensureDataDir() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  testWritableDirectory(DATA_DIR);
 }
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
@@ -975,7 +1011,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`EstateFlow listening on http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`EstateFlow listening on http://${HOST}:${PORT}`);
   console.log(`Database file: ${DB_PATH}`);
+  console.log(`Database storage: ${storage.mode}`);
 });
