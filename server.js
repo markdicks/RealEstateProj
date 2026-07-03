@@ -9,6 +9,9 @@ const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const FALLBACK_DATA_DIR = path.join(process.env.TMPDIR || process.env.TEMP || process.env.TMP || __dirname, "estateflow-data");
 const LEAD_STAGES = ["new", "warm", "hot", "nurture", "cold", "booked"];
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
+const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+const OPENAI_TIMEOUT_MS = Number(process.env.OPENAI_TIMEOUT_MS || 12000);
 
 const sessions = new Map();
 const storage = resolveStorage();
@@ -455,6 +458,10 @@ function dashboardPayload(user = null) {
   const payload = {
     user: publicUser(user),
     meta: db.meta,
+    assistant: {
+      aiEnabled: Boolean(OPENAI_API_KEY),
+      model: OPENAI_API_KEY ? OPENAI_MODEL : "rule-based"
+    },
     properties: db.properties,
     viewings: enrichedSlots,
     myBookings: user
@@ -847,13 +854,141 @@ function openViewingSlots() {
     .slice(0, 4);
 }
 
-function botReply(message, user, options = {}) {
+function extractOpenAIText(payload) {
+  if (typeof payload?.output_text === "string") return payload.output_text;
+  const chunks = [];
+
+  for (const item of payload?.output || []) {
+    for (const content of item.content || []) {
+      if (typeof content.text === "string") chunks.push(content.text);
+    }
+  }
+
+  return chunks.join("\n").trim();
+}
+
+function parseJsonFromModel(text) {
+  const cleaned = String(text || "")
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) return JSON.parse(cleaned.slice(start, end + 1));
+    throw new Error("The AI response was not valid JSON.");
+  }
+}
+
+function sanitizeAiSignals(signals = {}) {
+  const allowed = ["name", "email", "phone", "area", "propertyType", "bedrooms", "budget", "timeframe", "financing", "intent"];
+  const sanitized = {};
+
+  for (const key of allowed) {
+    if (signals[key]) sanitized[key] = cleanLeadValue(signals[key], 120);
+  }
+
+  if (sanitized.email) sanitized.email = sanitized.email.toLowerCase();
+  if (sanitized.name) sanitized.name = titleCase(sanitized.name);
+  if (sanitized.area) sanitized.area = titleCase(sanitized.area);
+  return sanitized;
+}
+
+async function askOpenAIForLeadReply({ message, user, lead, openSlots, mode = "qualify" }) {
+  if (!OPENAI_API_KEY) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), OPENAI_TIMEOUT_MS);
+
+  const instructions = [
+    "You are Ava, a friendly real estate lead-filtering assistant on a property viewing website.",
+    "Your business goal is to qualify buyers before agents spend time on them.",
+    "Sound human and conversational, but stay concise: 1-3 short sentences.",
+    "Collect missing buyer details naturally: area, property type, bedrooms, budget, timeframe, finance readiness, contact details, and viewing interest.",
+    "Do not claim a booking is confirmed unless the server context says mode is booking_success.",
+    "Deposit payments are coming soon; do not take payments.",
+    "Never ask for passwords, ID numbers, card details, or bank details.",
+    "Return only JSON with this shape: {\"reply\":\"...\",\"signals\":{},\"quickReplies\":[],\"shouldShowSlots\":true|false}."
+  ].join(" ");
+
+  const input = {
+    mode,
+    visitor: {
+      signedIn: Boolean(user),
+      name: user?.name || "",
+      email: user?.email || ""
+    },
+    currentLead: publicLead(lead),
+    latestMessage: String(message || "").slice(0, 1000),
+    availableViewingSlots: openSlots.map((slot) => ({
+      id: slot.id,
+      property: slot.property?.title,
+      area: slot.property?.address,
+      startsAt: slot.startsAt,
+      availableCount: slot.availableCount
+    })),
+    siteRules: {
+      maxUsersPerViewing: 3,
+      userCanOnlyBookViewings: true,
+      depositFeature: "coming soon",
+      leadFilteringProblem: "filter low-intent leads and surface high-fit buyers to staff"
+    }
+  };
+
+  try {
+    const response = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${OPENAI_API_KEY}`
+      },
+      body: JSON.stringify({
+        model: OPENAI_MODEL,
+        instructions,
+        input: JSON.stringify(input)
+      })
+    });
+
+    if (!response.ok) {
+      const details = await response.text();
+      console.warn(`OpenAI lead assistant failed (${response.status}): ${details.slice(0, 240)}`);
+      return null;
+    }
+
+    const payload = await response.json();
+    const parsed = parseJsonFromModel(extractOpenAIText(payload));
+    const reply = cleanLeadValue(parsed.reply, 520);
+    if (!reply) return null;
+
+    return {
+      reply,
+      signals: sanitizeAiSignals(parsed.signals),
+      quickReplies: Array.isArray(parsed.quickReplies)
+        ? parsed.quickReplies.map((replyText) => cleanLeadValue(replyText, 45)).filter(Boolean).slice(0, 4)
+        : [],
+      shouldShowSlots: Boolean(parsed.shouldShowSlots)
+    };
+  } catch (error) {
+    console.warn(`OpenAI lead assistant unavailable: ${error.message}`);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function botReply(message, user, options = {}) {
   const slotId = options.slotId || null;
   const lead = upsertLeadFromChat({ leadId: options.leadId, user, message, slotId });
   const text = String(message || "").toLowerCase();
   const openSlots = openViewingSlots();
-  const missingQuestion = leadQuestion(lead);
-  const leadPayload = publicLead(lead);
+  let missingQuestion = leadQuestion(lead);
+  let leadPayload = publicLead(lead);
 
   if (slotId) {
     if (!user) {
@@ -892,23 +1027,43 @@ function botReply(message, user, options = {}) {
   }
 
   if (text.includes("deposit")) {
+    const ai = await askOpenAIForLeadReply({ message, user, lead, openSlots });
+    if (ai?.signals) {
+      mergeLeadSignals(lead, ai.signals);
+      scoreLead(lead);
+      lead.updatedAt = nowIso();
+      saveDb();
+      missingQuestion = leadQuestion(lead);
+      leadPayload = publicLead(lead);
+    }
+
     return {
-      reply: `Deposit payments are still coming soon. For now I can qualify the buyer, capture contact details, and help book a viewing. ${missingQuestion || "You have given me enough to suggest a viewing."}`,
+      reply: ai?.reply || `Deposit payments are still coming soon. For now I can qualify the buyer, capture contact details, and help book a viewing. ${missingQuestion || "You have given me enough to suggest a viewing."}`,
       leadId: lead.id,
       lead: leadPayload,
-      quickReplies: quickRepliesForLead(lead),
-      suggestedSlots: openSlots
+      quickReplies: ai?.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
+      suggestedSlots: ai?.shouldShowSlots === false ? [] : openSlots
     };
   }
 
   if (text.includes("book") || text.includes("view") || text.includes("slot") || text.includes("time")) {
+    const ai = await askOpenAIForLeadReply({ message, user, lead, openSlots });
+    if (ai?.signals) {
+      mergeLeadSignals(lead, ai.signals);
+      scoreLead(lead);
+      lead.updatedAt = nowIso();
+      saveDb();
+      missingQuestion = leadQuestion(lead);
+      leadPayload = publicLead(lead);
+    }
+
     return {
-      reply: openSlots.length
+      reply: ai?.reply || (openSlots.length
         ? `${missingQuestion ? `${missingQuestion} ` : ""}I found open viewing times below. Each slot can take up to 3 people.`
-        : `${missingQuestion || "I have your details."} There are no open viewing slots right now, so an agent should add more from the admin portal.`,
+        : `${missingQuestion || "I have your details."} There are no open viewing slots right now, so an agent should add more from the admin portal.`),
       leadId: lead.id,
       lead: leadPayload,
-      quickReplies: quickRepliesForLead(lead),
+      quickReplies: ai?.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
       suggestedSlots: openSlots
     };
   }
@@ -920,6 +1075,26 @@ function botReply(message, user, options = {}) {
       lead: leadPayload,
       quickReplies: quickRepliesForLead(lead),
       suggestedSlots: openSlots
+    };
+  }
+
+  const ai = await askOpenAIForLeadReply({ message, user, lead, openSlots });
+  if (ai?.signals) {
+    mergeLeadSignals(lead, ai.signals);
+    scoreLead(lead);
+    lead.updatedAt = nowIso();
+    saveDb();
+    missingQuestion = leadQuestion(lead);
+    leadPayload = publicLead(lead);
+  }
+
+  if (ai?.reply) {
+    return {
+      reply: ai.reply,
+      leadId: lead.id,
+      lead: leadPayload,
+      quickReplies: ai.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
+      suggestedSlots: ai.shouldShowSlots ? openSlots : []
     };
   }
 
@@ -1066,7 +1241,7 @@ async function handleApi(req, res, url) {
 
   if (method === "POST" && url.pathname === "/api/chat") {
     const payload = await readJson(req);
-    sendJson(res, 200, botReply(payload.message, user, { slotId: payload.slotId, leadId: payload.leadId }));
+    sendJson(res, 200, await botReply(payload.message, user, { slotId: payload.slotId, leadId: payload.leadId }));
     return;
   }
 

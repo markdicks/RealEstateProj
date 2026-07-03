@@ -146,7 +146,7 @@ function renderLivePanel() {
           <h1>Viewing control room</h1>
           <p>Track the active viewing, upcoming times, booked places, and your saved viewing requests.</p>
         </div>
-        <span class="pill">${escapeHtml(state.dashboard?.meta?.botVersion ? `Bot v${state.dashboard.meta.botVersion}` : "Bot ready")}</span>
+        <span class="pill">${escapeHtml(state.dashboard?.assistant?.aiEnabled ? `AI on: ${state.dashboard.assistant.model}` : "Rule-based bot")}</span>
       </div>
 
       <div class="live-card">

@@ -24,8 +24,12 @@ Use a Render Web Service.
 - Start command: `npm start`
 - For persistent accounts/bookings: add a persistent disk mounted at `/var/data`, then set `DATA_DIR=/var/data`
 - For a free/no-disk test deploy: leave `DATA_DIR` unset, or let the app fall back to temporary storage
+- For the AI chatbot: set `OPENAI_API_KEY` to your OpenAI API key
+- Optional AI model override: set `OPENAI_MODEL`, for example `gpt-4.1-mini`
 
 The app writes the database to `realestate.db.json` inside `DATA_DIR`. If `DATA_DIR=/var/data` is set without a Render disk mounted at `/var/data`, Render can return `EACCES: permission denied, mkdir '/var/data'`. The app will now fall back to a temporary writable folder so the site can still boot, but accounts and bookings will not survive deploys or restarts until a persistent disk is attached.
+
+Never put `OPENAI_API_KEY` in `public/app.js`, commit it to GitHub, or send it to the browser. The server reads it from the environment and calls OpenAI privately.
 
 ## Roles
 
@@ -39,3 +43,13 @@ Each viewing slot has a default capacity of 3 active bookings.
 ## Lead Filtering Bot
 
 The floating chatbot collects buyer area, property type, budget, timeframe, finance readiness, contact details, and viewing interest. Staff users see these conversations as scored leads in the buyer inbox.
+
+If `OPENAI_API_KEY` is configured, Ava uses OpenAI's Responses API for more natural conversation while the server still controls lead scoring, database writes, and booking limits. If the key is missing or the API call fails, the rule-based lead filter continues working.
+
+For local PowerShell testing without saving the key permanently:
+
+```powershell
+$env:OPENAI_API_KEY="your_api_key_here"
+$env:OPENAI_MODEL="gpt-4.1-mini"
+npm start
+```
