@@ -675,7 +675,7 @@ function extractLeadSignals(message, user) {
   const propertyType = propertyTypes.find(([keyword]) => text.includes(keyword));
   if (propertyType) signals.propertyType = propertyType[1];
 
-  const bedrooms = raw.match(/\b([1-9])\s*(?:bed|beds|bedroom|bedrooms)\b/i);
+  const bedrooms = raw.match(/\b([1-9])\s*(?:bed|beds|bedroom|bedrooms|bedr+o*m+s?|br)\b/i);
   if (bedrooms) signals.bedrooms = `${bedrooms[1]} bedrooms`;
 
   const budgetMatch =
@@ -689,7 +689,7 @@ function extractLeadSignals(message, user) {
     signals.timeframe = "Next two weeks";
   } else if (/(this month|month|30 days|few weeks)/i.test(text)) {
     signals.timeframe = "This month";
-  } else if (/(browsing|just looking|not sure|later)/i.test(text)) {
+  } else if (/(browsing|just looking|not sure|later|do not know|don't know|dont know|no idea|undecided|still deciding)/i.test(text)) {
     signals.timeframe = "Browsing";
   }
 
@@ -810,6 +810,12 @@ function upsertLeadFromChat({ leadId, user, message, slotId }) {
 }
 
 function leadQuestion(lead) {
+  if (lead.bedrooms && !lead.propertyType) {
+    return `Great, ${lead.bedrooms}. Are you thinking apartment, townhouse, house, or are you open to anything?`;
+  }
+  if (lead.bedrooms && !lead.area) {
+    return `Which area should I check for ${lead.bedrooms}, or should I show the closest available options first?`;
+  }
   if (!lead.area || !lead.propertyType) {
     return "What area are you looking in, and what kind of place should I match you with?";
   }
@@ -829,6 +835,8 @@ function leadQuestion(lead) {
 }
 
 function quickRepliesForLead(lead) {
+  if (lead.bedrooms && !lead.propertyType) return ["Apartment", "Townhouse", "House", "Open to anything"];
+  if (lead.bedrooms && !lead.area) return ["Sandton", "Cape Town", "Pretoria East", "Show available"];
   if (!lead.area || !lead.propertyType) return ["Townhouse in Sandton", "Apartment in Cape Town", "Family home in Pretoria East"];
   if (!lead.budget) return ["Under R2.5m", "Around R3m", "R4m plus"];
   if (!lead.timeframe) return ["This weekend", "This month", "Just browsing"];
@@ -852,6 +860,92 @@ function openViewingSlots() {
     .map(enrichSlot)
     .filter((slot) => slot.availableCount > 0)
     .slice(0, 4);
+}
+
+function isUncertainMessage(message) {
+  return /\b(do not know|don't know|dont know|not sure|no idea|undecided|still deciding|anything|open to anything|show me options)\b/i.test(String(message || ""));
+}
+
+function propertySearchText(property) {
+  return [
+    property?.title,
+    property?.address,
+    property?.summary,
+    ...(property?.features || [])
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+}
+
+function slotMatchesLead(slot, lead) {
+  const propertyText = propertySearchText(slot.property);
+  const bedroomNumber = String(lead.bedrooms || "").match(/\d+/)?.[0];
+
+  if (bedroomNumber && !propertyText.includes(`${bedroomNumber} bed`)) return false;
+  if (lead.area && !propertyText.includes(lead.area.toLowerCase())) return false;
+
+  if (lead.propertyType) {
+    const type = lead.propertyType.toLowerCase();
+    const typeMatches =
+      propertyText.includes(type) ||
+      (type.includes("apartment") && propertyText.includes("flat")) ||
+      (type.includes("family") && propertyText.includes("home")) ||
+      (type.includes("house") && propertyText.includes("home"));
+    if (!typeMatches) return false;
+  }
+
+  return true;
+}
+
+function suggestedSlotsForLead(lead, openSlots) {
+  const matchingSlots = openSlots.filter((slot) => slotMatchesLead(slot, lead));
+  return (matchingSlots.length ? matchingSlots : openSlots).slice(0, 4);
+}
+
+function fallbackLeadReply(lead, message, openSlots) {
+  const uncertain = isUncertainMessage(message);
+  const hasSlots = openSlots.length > 0;
+
+  if (uncertain && !lead.bedrooms && !lead.area && !lead.propertyType) {
+    return hasSlots
+      ? "No stress. We can start broad. Do you want to begin with bedrooms, budget, or just see the next available viewings?"
+      : "No stress. We can start broad. Tell me bedrooms or rough budget first, and I will narrow it down from there.";
+  }
+
+  if (lead.bedrooms && !lead.propertyType && !lead.area) {
+    return `Yes, I can work with ${lead.bedrooms}. Do you prefer an apartment, townhouse, or house? If you are not sure, I can show the closest available options.`;
+  }
+
+  if (lead.bedrooms && !lead.area) {
+    return `Good start: ${lead.bedrooms}. Which area should I check, or should I show the available viewing times first?`;
+  }
+
+  if (lead.area && !lead.propertyType) {
+    return `Got it, ${lead.area}. What kind of place should I focus on there: apartment, townhouse, or house?`;
+  }
+
+  if (lead.propertyType && !lead.area) {
+    return `Okay, ${lead.propertyType.toLowerCase()}. Which area should I check first?`;
+  }
+
+  if (!lead.budget) {
+    return `That helps. What budget range should I keep ${leadSummary(lead)} inside?`;
+  }
+
+  if (!lead.timeframe) {
+    return `Makes sense. Are you hoping to view soon, this month, or are you still browsing?`;
+  }
+
+  if (!lead.financing) {
+    return "Last useful filter: are you buying cash, pre-approved, or still sorting finance?";
+  }
+
+  if (!lead.email && !lead.phone) {
+    return "This looks like a decent match. What phone number or email should the agent use if a good slot opens up?";
+  }
+
+  return `Nice, I have enough to treat this as a ${lead.qualification.toLowerCase()} lead: ${leadSummary(lead)}. Pick a viewing time and I will attach the context for the agent.`;
 }
 
 function extractOpenAIText(payload) {
@@ -910,6 +1004,8 @@ async function askOpenAIForLeadReply({ message, user, lead, openSlots, mode = "q
     "Your business goal is to qualify buyers before agents spend time on them.",
     "Sound human and conversational, but stay concise: 1-3 short sentences.",
     "Collect missing buyer details naturally: area, property type, bedrooms, budget, timeframe, finance readiness, contact details, and viewing interest.",
+    "If the buyer says they are unsure, do not repeat the same question; offer easy starting points such as bedrooms, budget, or showing available viewings.",
+    "If the buyer gives partial info, acknowledge it and build from it.",
     "Do not claim a booking is confirmed unless the server context says mode is booking_success.",
     "Deposit payments are coming soon; do not take payments.",
     "Never ask for passwords, ID numbers, card details, or bank details.",
@@ -989,15 +1085,16 @@ async function botReply(message, user, options = {}) {
   const openSlots = openViewingSlots();
   let missingQuestion = leadQuestion(lead);
   let leadPayload = publicLead(lead);
+  const slotsForCurrentLead = () => suggestedSlotsForLead(lead, openSlots);
 
   if (slotId) {
     if (!user) {
       return {
-        reply: `I can hold that viewing once you sign in. Before we do that, ${missingQuestion ? missingQuestion.charAt(0).toLowerCase() + missingQuestion.slice(1) : "you look ready for an agent to follow up."}`,
+        reply: `I can hold that viewing once you sign in. ${missingQuestion || "You look ready for an agent to follow up."}`,
         leadId: lead.id,
         lead: leadPayload,
         quickReplies: quickRepliesForLead(lead),
-        suggestedSlots: openSlots
+        suggestedSlots: slotsForCurrentLead()
       };
     }
     try {
@@ -1013,7 +1110,7 @@ async function botReply(message, user, options = {}) {
         lead: publicLead(lead),
         booking: enrichBooking(booking),
         quickReplies: quickRepliesForLead(lead),
-        suggestedSlots: openSlots.filter((slot) => slot.id !== slotId)
+        suggestedSlots: slotsForCurrentLead().filter((slot) => slot.id !== slotId)
       };
     } catch (error) {
       return {
@@ -1021,7 +1118,7 @@ async function botReply(message, user, options = {}) {
         leadId: lead.id,
         lead: leadPayload,
         quickReplies: quickRepliesForLead(lead),
-        suggestedSlots: openSlots
+        suggestedSlots: slotsForCurrentLead()
       };
     }
   }
@@ -1042,7 +1139,7 @@ async function botReply(message, user, options = {}) {
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: ai?.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
-      suggestedSlots: ai?.shouldShowSlots === false ? [] : openSlots
+      suggestedSlots: ai?.shouldShowSlots === false ? [] : slotsForCurrentLead()
     };
   }
 
@@ -1064,7 +1161,7 @@ async function botReply(message, user, options = {}) {
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: ai?.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
-      suggestedSlots: openSlots
+      suggestedSlots: slotsForCurrentLead()
     };
   }
 
@@ -1074,7 +1171,7 @@ async function botReply(message, user, options = {}) {
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: quickRepliesForLead(lead),
-      suggestedSlots: openSlots
+      suggestedSlots: slotsForCurrentLead()
     };
   }
 
@@ -1094,17 +1191,17 @@ async function botReply(message, user, options = {}) {
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: ai.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
-      suggestedSlots: ai.shouldShowSlots ? openSlots : []
+      suggestedSlots: ai.shouldShowSlots ? slotsForCurrentLead() : []
     };
   }
 
   if (missingQuestion) {
     return {
-      reply: `Got it. I am narrowing this down so the agent only sees useful leads. ${missingQuestion}`,
+      reply: fallbackLeadReply(lead, message, openSlots),
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: quickRepliesForLead(lead),
-      suggestedSlots: openSlots
+      suggestedSlots: slotsForCurrentLead()
     };
   }
 
@@ -1113,7 +1210,7 @@ async function botReply(message, user, options = {}) {
     leadId: lead.id,
     lead: leadPayload,
     quickReplies: quickRepliesForLead(lead),
-    suggestedSlots: openSlots
+    suggestedSlots: slotsForCurrentLead()
   };
 }
 

@@ -14,11 +14,11 @@ const state = {
   chat: [
     {
       from: "bot",
-      text: "Hey, I am Ava. I will help you find a viewing that actually fits. What area and type of place are you looking for?"
+      text: "Hey, I am Ava. I will help you find a viewing that actually fits. If you are not sure yet, start with bedrooms, budget, or the kind of place you like."
     }
   ],
   chatSuggestions: [],
-  chatQuickReplies: ["Townhouse in Sandton", "Apartment in Cape Town", "Family home in Pretoria East"]
+  chatQuickReplies: ["2 bedrooms", "Under R2.5m", "Show me options"]
 };
 
 const fmtDate = new Intl.DateTimeFormat(undefined, {
