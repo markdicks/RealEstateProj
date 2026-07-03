@@ -8,6 +8,7 @@ const HOST = process.env.HOST || "0.0.0.0";
 const PUBLIC_DIR = path.join(__dirname, "public");
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const FALLBACK_DATA_DIR = path.join(process.env.TMPDIR || process.env.TEMP || process.env.TMP || __dirname, "estateflow-data");
+const LEAD_STAGES = ["new", "warm", "hot", "nurture", "cold", "booked"];
 
 const sessions = new Map();
 const storage = resolveStorage();
@@ -92,7 +93,8 @@ function normalizeDb(db) {
     users: Array.isArray(db.users) ? db.users : [],
     properties: Array.isArray(db.properties) ? db.properties : [],
     viewingSlots: Array.isArray(db.viewingSlots) ? db.viewingSlots : [],
-    bookings: Array.isArray(db.bookings) ? db.bookings : []
+    bookings: Array.isArray(db.bookings) ? db.bookings : [],
+    leads: Array.isArray(db.leads) ? db.leads : []
   };
 
   normalized.meta.createdAt = normalized.meta.createdAt || nowIso();
@@ -226,6 +228,31 @@ function normalizeDb(db) {
     booking.notes = String(booking.notes || "").trim();
     booking.createdAt = booking.createdAt || nowIso();
     booking.updatedAt = booking.updatedAt || booking.createdAt;
+  }
+
+  for (const lead of normalized.leads) {
+    lead.id = lead.id || makeId("lead");
+    lead.userId = lead.userId || null;
+    lead.name = String(lead.name || "").trim();
+    lead.email = String(lead.email || "").trim().toLowerCase();
+    lead.phone = String(lead.phone || "").trim();
+    lead.area = String(lead.area || "").trim();
+    lead.propertyType = String(lead.propertyType || "").trim();
+    lead.bedrooms = String(lead.bedrooms || "").trim();
+    lead.budget = String(lead.budget || "").trim();
+    lead.timeframe = String(lead.timeframe || "").trim();
+    lead.financing = String(lead.financing || "").trim();
+    lead.intent = String(lead.intent || "buy").trim();
+    lead.notes = String(lead.notes || "").trim();
+    lead.lastMessage = String(lead.lastMessage || "").trim();
+    lead.requestedSlotId = lead.requestedSlotId || null;
+    lead.bookedSlotId = lead.bookedSlotId || null;
+    lead.score = Number(lead.score || 0);
+    lead.qualification = lead.qualification || "New";
+    lead.stage = LEAD_STAGES.includes(lead.stage) ? lead.stage : "new";
+    lead.messages = Array.isArray(lead.messages) ? lead.messages.slice(-50) : [];
+    lead.createdAt = lead.createdAt || nowIso();
+    lead.updatedAt = lead.updatedAt || lead.createdAt;
   }
 
   return normalized;
@@ -381,6 +408,44 @@ function enrichBooking(booking) {
   };
 }
 
+function publicLead(lead) {
+  if (!lead) return null;
+  return {
+    id: lead.id,
+    name: lead.name,
+    email: lead.email,
+    phone: lead.phone,
+    area: lead.area,
+    propertyType: lead.propertyType,
+    bedrooms: lead.bedrooms,
+    budget: lead.budget,
+    timeframe: lead.timeframe,
+    financing: lead.financing,
+    intent: lead.intent,
+    score: lead.score,
+    qualification: lead.qualification,
+    stage: lead.stage,
+    requestedSlotId: lead.requestedSlotId,
+    bookedSlotId: lead.bookedSlotId,
+    updatedAt: lead.updatedAt
+  };
+}
+
+function enrichLead(lead) {
+  const user = db.users.find((candidate) => candidate.id === lead.userId);
+  const requestedSlot = db.viewingSlots.find((candidate) => candidate.id === lead.requestedSlotId);
+  const bookedSlot = db.viewingSlots.find((candidate) => candidate.id === lead.bookedSlotId);
+  return {
+    ...publicLead(lead),
+    notes: lead.notes,
+    lastMessage: lead.lastMessage,
+    user: publicUser(user),
+    requestedSlot: requestedSlot ? enrichSlot(requestedSlot) : null,
+    bookedSlot: bookedSlot ? enrichSlot(bookedSlot) : null,
+    createdAt: lead.createdAt
+  };
+}
+
 function sortSlots(slots) {
   return [...slots].sort((a, b) => new Date(a.startsAt) - new Date(b.startsAt));
 }
@@ -404,6 +469,9 @@ function dashboardPayload(user = null) {
     payload.staffBookings = db.bookings
       .map(enrichBooking)
       .sort((a, b) => new Date(a.slot?.startsAt || a.createdAt) - new Date(b.slot?.startsAt || b.createdAt));
+    payload.leads = db.leads
+      .map(enrichLead)
+      .sort((a, b) => (b.score || 0) - (a.score || 0) || new Date(b.updatedAt) - new Date(a.updatedAt));
   }
 
   if (isAdmin(user)) {
@@ -546,31 +614,278 @@ function validatePropertyPayload(payload) {
   };
 }
 
-function botReply(message, user, slotId = null) {
-  const text = String(message || "").toLowerCase();
-  const openSlots = sortSlots(db.viewingSlots)
+function titleCase(value) {
+  return String(value || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function cleanLeadValue(value, maxLength = 120) {
+  return String(value || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function extractLeadSignals(message, user) {
+  const raw = String(message || "");
+  const text = raw.toLowerCase();
+  const signals = {};
+
+  const email = raw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+  if (email) signals.email = email[0].toLowerCase();
+
+  const phone = raw.match(/(?:\+?\d[\d\s().-]{7,}\d)/);
+  if (phone) signals.phone = cleanLeadValue(phone[0], 40);
+
+  const nameMatch = raw.match(/\b(?:my name is|i am|i'm|im)\s+([a-z][a-z\s'-]{1,38})/i);
+  if (nameMatch) {
+    const possibleName = cleanLeadValue(nameMatch[1], 50);
+    if (!/(looking|buying|after|interested|ready|hoping)/i.test(possibleName)) signals.name = titleCase(possibleName);
+  } else if (user?.name) {
+    signals.name = user.name;
+  }
+
+  const areaNames = ["sandton", "cape town", "pretoria east", "pretoria", "johannesburg", "durban", "centurion", "midrand"];
+  const knownArea = areaNames.find((area) => text.includes(area));
+  if (knownArea) {
+    signals.area = titleCase(knownArea);
+  } else {
+    const areaMatch = raw.match(/\b(?:in|near|around|close to)\s+([a-z][a-z\s-]{2,35})(?=[,.]|$|\swith\s|\sunder\s|\sfor\s|\sand\s|\sbudget\s)/i);
+    if (areaMatch) signals.area = titleCase(areaMatch[1]);
+  }
+
+  const propertyTypes = [
+    ["townhouse", "Townhouse"],
+    ["apartment", "Apartment"],
+    ["flat", "Apartment"],
+    ["family home", "Family home"],
+    ["house", "House"],
+    ["estate", "Estate home"],
+    ["investment", "Investment property"]
+  ];
+  const propertyType = propertyTypes.find(([keyword]) => text.includes(keyword));
+  if (propertyType) signals.propertyType = propertyType[1];
+
+  const bedrooms = raw.match(/\b([1-9])\s*(?:bed|beds|bedroom|bedrooms)\b/i);
+  if (bedrooms) signals.bedrooms = `${bedrooms[1]} bedrooms`;
+
+  const budgetMatch =
+    raw.match(/\b(?:budget|under|up to|around|spend|afford|price)\s*(?:is|of|:)?\s*(r?\s?\d+(?:[.,]\d+)?\s*(?:m|million|k|thousand)?(?:\s?-\s?r?\s?\d+(?:[.,]\d+)?\s*(?:m|million|k|thousand)?)?)/i) ||
+    raw.match(/\bR\s?\d[\d\s.,]*(?:m|million|k|thousand)?\b/i);
+  if (budgetMatch) signals.budget = cleanLeadValue(budgetMatch[1] || budgetMatch[0], 50).replace(/^r/i, "R");
+
+  if (/(asap|today|tomorrow|this week|weekend|urgent|immediately|right away)/i.test(text)) {
+    signals.timeframe = "ASAP / this week";
+  } else if (/(next week|two weeks|2 weeks|fortnight)/i.test(text)) {
+    signals.timeframe = "Next two weeks";
+  } else if (/(this month|month|30 days|few weeks)/i.test(text)) {
+    signals.timeframe = "This month";
+  } else if (/(browsing|just looking|not sure|later)/i.test(text)) {
+    signals.timeframe = "Browsing";
+  }
+
+  if (/(cash buyer|cash|no bond)/i.test(text)) {
+    signals.financing = "Cash buyer";
+  } else if (/(pre[-\s]?approved|approved bond|bond approved)/i.test(text)) {
+    signals.financing = "Pre-approved bond";
+  } else if (/(bond|finance|loan|bank)/i.test(text)) {
+    signals.financing = "Needs finance";
+  }
+
+  if (/(rent|rental)/i.test(text)) {
+    signals.intent = "rent";
+  } else if (/(invest|investment)/i.test(text)) {
+    signals.intent = "invest";
+  } else if (/(buy|purchase|deposit|viewing|view)/i.test(text)) {
+    signals.intent = "buy";
+  }
+
+  return signals;
+}
+
+function findOrCreateLead(leadId, user) {
+  let lead = leadId ? db.leads.find((candidate) => candidate.id === leadId) : null;
+
+  if (!lead && user) {
+    lead = db.leads
+      .filter((candidate) => candidate.userId === user.id && !["booked", "cold"].includes(candidate.stage))
+      .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))[0];
+  }
+
+  if (!lead) {
+    lead = {
+      id: makeId("lead"),
+      userId: user?.id || null,
+      name: user?.name || "",
+      email: user?.email || "",
+      phone: "",
+      area: "",
+      propertyType: "",
+      bedrooms: "",
+      budget: "",
+      timeframe: "",
+      financing: "",
+      intent: "buy",
+      notes: "",
+      lastMessage: "",
+      requestedSlotId: null,
+      bookedSlotId: null,
+      score: 0,
+      qualification: "New",
+      stage: "new",
+      messages: [],
+      createdAt: nowIso(),
+      updatedAt: nowIso()
+    };
+    db.leads.push(lead);
+  }
+
+  if (user && !lead.userId) lead.userId = user.id;
+  if (user?.name && !lead.name) lead.name = user.name;
+  if (user?.email && !lead.email) lead.email = user.email;
+  return lead;
+}
+
+function mergeLeadSignals(lead, signals) {
+  for (const [key, value] of Object.entries(signals)) {
+    if (value) lead[key] = cleanLeadValue(value, key === "notes" ? 500 : 120);
+  }
+}
+
+function scoreLead(lead) {
+  let score = 10;
+  if (lead.name) score += 5;
+  if (lead.email || lead.phone) score += 20;
+  if (lead.area) score += 10;
+  if (lead.propertyType) score += 10;
+  if (lead.bedrooms) score += 5;
+  if (lead.budget) score += 20;
+  if (lead.timeframe) score += lead.timeframe === "Browsing" ? 3 : 15;
+  if (lead.financing === "Cash buyer" || lead.financing === "Pre-approved bond") score += 20;
+  if (lead.financing === "Needs finance") score += 8;
+  if (lead.bookedSlotId) score += 20;
+  if (lead.userId) score += 5;
+
+  lead.score = Math.min(100, score);
+  lead.qualification = lead.score >= 75 ? "Hot" : lead.score >= 45 ? "Warm" : "New";
+
+  if (lead.bookedSlotId) {
+    lead.stage = "booked";
+  } else if (!["nurture", "cold"].includes(lead.stage)) {
+    if (lead.score >= 75) lead.stage = "hot";
+    else if (lead.score >= 45) lead.stage = "warm";
+    else lead.stage = "new";
+  }
+}
+
+function upsertLeadFromChat({ leadId, user, message, slotId }) {
+  const lead = findOrCreateLead(leadId, user);
+  const signals = extractLeadSignals(message, user);
+  mergeLeadSignals(lead, signals);
+
+  if (slotId) lead.requestedSlotId = slotId;
+  if (message) {
+    lead.lastMessage = cleanLeadValue(message, 280);
+    lead.messages.push({
+      from: "visitor",
+      text: lead.lastMessage,
+      at: nowIso()
+    });
+    lead.messages = lead.messages.slice(-50);
+  }
+
+  lead.updatedAt = nowIso();
+  scoreLead(lead);
+  saveDb();
+  return lead;
+}
+
+function leadQuestion(lead) {
+  if (!lead.area || !lead.propertyType) {
+    return "What area are you looking in, and what kind of place should I match you with?";
+  }
+  if (!lead.budget) {
+    return "What budget range should I keep you inside?";
+  }
+  if (!lead.timeframe) {
+    return "How soon are you hoping to view or buy?";
+  }
+  if (!lead.financing) {
+    return "Are you buying cash, already pre-approved, or still sorting finance?";
+  }
+  if (!lead.email && !lead.phone) {
+    return "What phone number or email should the agent use if a good slot opens up?";
+  }
+  return null;
+}
+
+function quickRepliesForLead(lead) {
+  if (!lead.area || !lead.propertyType) return ["Townhouse in Sandton", "Apartment in Cape Town", "Family home in Pretoria East"];
+  if (!lead.budget) return ["Under R2.5m", "Around R3m", "R4m plus"];
+  if (!lead.timeframe) return ["This weekend", "This month", "Just browsing"];
+  if (!lead.financing) return ["Cash buyer", "Pre-approved bond", "Need finance"];
+  return ["Show viewing times", "I want to book", "Deposit info"];
+}
+
+function leadSummary(lead) {
+  const bits = [
+    lead.propertyType && `${lead.propertyType}`,
+    lead.area && `in ${lead.area}`,
+    lead.budget && `around ${lead.budget}`,
+    lead.timeframe && `(${lead.timeframe})`
+  ].filter(Boolean);
+  return bits.length ? bits.join(" ") : "your search";
+}
+
+function openViewingSlots() {
+  return sortSlots(db.viewingSlots)
     .filter((slot) => slot.status === "open" && new Date(slot.endsAt).getTime() > Date.now())
     .map(enrichSlot)
     .filter((slot) => slot.availableCount > 0)
     .slice(0, 4);
+}
+
+function botReply(message, user, options = {}) {
+  const slotId = options.slotId || null;
+  const lead = upsertLeadFromChat({ leadId: options.leadId, user, message, slotId });
+  const text = String(message || "").toLowerCase();
+  const openSlots = openViewingSlots();
+  const missingQuestion = leadQuestion(lead);
+  const leadPayload = publicLead(lead);
 
   if (slotId) {
     if (!user) {
       return {
-        reply: "I can book that viewing for you after you sign in or create an account.",
+        reply: `I can hold that viewing once you sign in. Before we do that, ${missingQuestion ? missingQuestion.charAt(0).toLowerCase() + missingQuestion.slice(1) : "you look ready for an agent to follow up."}`,
+        leadId: lead.id,
+        lead: leadPayload,
+        quickReplies: quickRepliesForLead(lead),
         suggestedSlots: openSlots
       };
     }
     try {
-      const booking = createBooking({ userId: user.id, slotId, notes: "Booked through chatbot", createdBy: "chatbot" });
+      const booking = createBooking({ userId: user.id, slotId, notes: `Chat-qualified lead: ${leadSummary(lead)}`, createdBy: "chatbot" });
+      lead.bookedSlotId = slotId;
+      lead.userId = user.id;
+      lead.updatedAt = nowIso();
+      scoreLead(lead);
+      saveDb();
       return {
-        reply: "Done. Your viewing is booked and saved to the database.",
+        reply: `Done, I booked that viewing for you. I have you marked as a ${lead.qualification.toLowerCase()} match, so the team can focus on the right follow-up instead of guessing.`,
+        leadId: lead.id,
+        lead: publicLead(lead),
         booking: enrichBooking(booking),
+        quickReplies: quickRepliesForLead(lead),
         suggestedSlots: openSlots.filter((slot) => slot.id !== slotId)
       };
     } catch (error) {
       return {
-        reply: error.message,
+        reply: `${error.message} ${missingQuestion || "I can show you another slot if you want."}`,
+        leadId: lead.id,
+        lead: leadPayload,
+        quickReplies: quickRepliesForLead(lead),
         suggestedSlots: openSlots
       };
     }
@@ -578,7 +893,10 @@ function botReply(message, user, slotId = null) {
 
   if (text.includes("deposit")) {
     return {
-      reply: "Deposit payments are marked as coming soon. For now, I can help you choose a property and book a viewing slot.",
+      reply: `Deposit payments are still coming soon. For now I can qualify the buyer, capture contact details, and help book a viewing. ${missingQuestion || "You have given me enough to suggest a viewing."}`,
+      leadId: lead.id,
+      lead: leadPayload,
+      quickReplies: quickRepliesForLead(lead),
       suggestedSlots: openSlots
     };
   }
@@ -586,21 +904,40 @@ function botReply(message, user, slotId = null) {
   if (text.includes("book") || text.includes("view") || text.includes("slot") || text.includes("time")) {
     return {
       reply: openSlots.length
-        ? "Here are the next viewing slots with space available. Each slot allows up to 3 users."
-        : "There are no open viewing slots right now. An admin can add more from the portal.",
+        ? `${missingQuestion ? `${missingQuestion} ` : ""}I found open viewing times below. Each slot can take up to 3 people.`
+        : `${missingQuestion || "I have your details."} There are no open viewing slots right now, so an agent should add more from the admin portal.`,
+      leadId: lead.id,
+      lead: leadPayload,
+      quickReplies: quickRepliesForLead(lead),
       suggestedSlots: openSlots
     };
   }
 
   if (text.includes("admin") || text.includes("manager")) {
     return {
-      reply: "Admins can manage users, viewings, and bookings. Managers can see upcoming bookings once an admin assigns the role.",
+      reply: "Admins and managers can now see a lead inbox with fit score, budget, timeframe, finance readiness, and the last thing the buyer said.",
+      leadId: lead.id,
+      lead: leadPayload,
+      quickReplies: quickRepliesForLead(lead),
+      suggestedSlots: openSlots
+    };
+  }
+
+  if (missingQuestion) {
+    return {
+      reply: `Got it. I am narrowing this down so the agent only sees useful leads. ${missingQuestion}`,
+      leadId: lead.id,
+      lead: leadPayload,
+      quickReplies: quickRepliesForLead(lead),
       suggestedSlots: openSlots
     };
   }
 
   return {
-    reply: "I can help you compare listings, find upcoming viewing times, or book a viewing. Ask me for available slots when you are ready.",
+    reply: `Nice, I have enough to treat this as a ${lead.qualification.toLowerCase()} lead: ${leadSummary(lead)}. Pick a viewing time and I will attach the context for the agent.`,
+    leadId: lead.id,
+    lead: leadPayload,
+    quickReplies: quickRepliesForLead(lead),
     suggestedSlots: openSlots
   };
 }
@@ -729,7 +1066,7 @@ async function handleApi(req, res, url) {
 
   if (method === "POST" && url.pathname === "/api/chat") {
     const payload = await readJson(req);
-    sendJson(res, 200, botReply(payload.message, user, payload.slotId));
+    sendJson(res, 200, botReply(payload.message, user, { slotId: payload.slotId, leadId: payload.leadId }));
     return;
   }
 
@@ -737,6 +1074,29 @@ async function handleApi(req, res, url) {
     const staff = requireStaff(req, res);
     if (!staff) return;
     sendJson(res, 200, dashboardPayload(staff));
+    return;
+  }
+
+  const leadMatch = url.pathname.match(/^\/api\/admin\/leads\/([^/]+)$/);
+  if (method === "PUT" && leadMatch) {
+    const staff = requireStaff(req, res);
+    if (!staff) return;
+    const lead = db.leads.find((candidate) => candidate.id === leadMatch[1]);
+    if (!lead) {
+      sendError(res, 404, "Lead was not found.");
+      return;
+    }
+    const payload = await readJson(req);
+    const nextStage = String(payload.stage || lead.stage).trim();
+    if (!LEAD_STAGES.includes(nextStage)) {
+      sendError(res, 400, "Choose a valid lead stage.");
+      return;
+    }
+    lead.stage = nextStage;
+    lead.notes = typeof payload.notes === "string" ? cleanLeadValue(payload.notes, 500) : lead.notes;
+    lead.updatedAt = nowIso();
+    saveDb();
+    sendJson(res, 200, { lead: enrichLead(lead), dashboard: dashboardPayload(staff) });
     return;
   }
 

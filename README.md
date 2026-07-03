@@ -1,6 +1,6 @@
 # EstateFlow Real Estate Website
 
-EstateFlow is a Render-ready Node website for real estate viewings. It includes user accounts, a file-backed database, viewing bookings, role-based admin dashboards, a simple booking chatbot, and super-admin database tools.
+EstateFlow is a Render-ready Node website for real estate viewings. It includes user accounts, a file-backed database, viewing bookings, role-based admin dashboards, a floating lead-filtering chatbot, and super-admin database tools.
 
 ## Local Run
 
@@ -35,3 +35,7 @@ The app writes the database to `realestate.db.json` inside `DATA_DIR`. If `DATA_
 - `superadmin`: all admin features plus bot refresh, database export, and database import.
 
 Each viewing slot has a default capacity of 3 active bookings.
+
+## Lead Filtering Bot
+
+The floating chatbot collects buyer area, property type, budget, timeframe, finance readiness, contact details, and viewing interest. Staff users see these conversations as scored leads in the buyer inbox.

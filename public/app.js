@@ -8,13 +8,17 @@ const state = {
   editingSlotId: null,
   editingBookingId: null,
   editingPropertyId: null,
+  chatOpen: true,
+  leadId: window.localStorage.getItem("estateflowLeadId") || null,
+  currentLead: null,
   chat: [
     {
       from: "bot",
-      text: "Hi, I can help with viewing times, bookings, and basic property questions."
+      text: "Hey, I am Ava. I will help you find a viewing that actually fits. What area and type of place are you looking for?"
     }
   ],
-  chatSuggestions: []
+  chatSuggestions: [],
+  chatQuickReplies: ["Townhouse in Sandton", "Apartment in Cape Town", "Family home in Pretoria East"]
 };
 
 const fmtDate = new Intl.DateTimeFormat(undefined, {
@@ -87,6 +91,18 @@ function liveSlot() {
 
 function slotLabel(slot) {
   return `${fmtDate.format(new Date(slot.startsAt))} - ${fmtDate.format(new Date(slot.endsAt))}`;
+}
+
+function leadLabel(lead) {
+  if (!lead) return "New";
+  return `${lead.qualification || "New"} - ${lead.score || 0}%`;
+}
+
+function leadClass(lead) {
+  const qualification = String(lead?.qualification || "new").toLowerCase();
+  if (qualification === "hot") return "hot";
+  if (qualification === "warm") return "warm";
+  return "new";
 }
 
 function updateDashboard(nextDashboard) {
@@ -314,34 +330,53 @@ function renderAuthPanel() {
 }
 
 function renderChatPanel() {
+  const lead = state.currentLead;
+  const score = Math.max(0, Math.min(100, Number(lead?.score || 0)));
   return `
-    <section class="chat-panel">
-      <div class="panel-head">
-        <div>
-          <p class="kicker">AI assistant</p>
-          <h3>Booking chatbot</h3>
-          <p>Ask about slots, viewings, or deposits.</p>
+    <div class="chat-overlay ${state.chatOpen ? "open" : "collapsed"}">
+      <button class="chat-launcher" data-action="toggle-chat" aria-expanded="${state.chatOpen ? "true" : "false"}">
+        <span class="launcher-dot"></span>
+        <span>Ava lead filter</span>
+        <strong>${escapeHtml(leadLabel(lead))}</strong>
+      </button>
+      <section class="chat-panel lead-chat" aria-label="Ava lead filter">
+        <div class="chat-head">
+          <div>
+            <p class="kicker">Lead filter</p>
+            <h3>Ava</h3>
+          </div>
+          <button class="btn small" data-action="toggle-chat" type="button">Hide</button>
         </div>
-      </div>
-      <div class="chat-log" id="chatLog">
-        ${state.chat.map((message) => `<div class="message ${message.from}">${escapeHtml(message.text)}</div>`).join("")}
-      </div>
-      <div class="chat-suggestions">
-        ${state.chatSuggestions
-          .map(
-            (slot) => `
-          <button class="btn small subtle" data-chat-book-slot="${escapeHtml(slot.id)}">
-            ${escapeHtml(slot.property?.title || "Viewing")} - ${escapeHtml(fmtDate.format(new Date(slot.startsAt)))}
-          </button>
-        `
-          )
-          .join("")}
-      </div>
-      <form class="chat-input" data-form="chat">
-        <input name="message" aria-label="Chat message" placeholder="Ask for available viewing slots">
-        <button class="btn primary" type="submit">Send</button>
-      </form>
-    </section>
+        <div class="lead-meter ${leadClass(lead)}">
+          <div>
+            <span>Buyer fit</span>
+            <strong>${escapeHtml(leadLabel(lead))}</strong>
+          </div>
+          <div class="meter-track"><span style="width: ${score}%"></span></div>
+        </div>
+        <div class="chat-log" id="chatLog">
+          ${state.chat.map((message) => `<div class="message ${message.from}">${escapeHtml(message.text)}</div>`).join("")}
+        </div>
+        <div class="chat-suggestions">
+          ${state.chatQuickReplies
+            .map((prompt) => `<button class="btn small subtle" data-chat-prompt="${escapeHtml(prompt)}">${escapeHtml(prompt)}</button>`)
+            .join("")}
+          ${state.chatSuggestions
+            .map(
+              (slot) => `
+            <button class="btn small subtle" data-chat-book-slot="${escapeHtml(slot.id)}">
+              ${escapeHtml(slot.property?.title || "Viewing")} - ${escapeHtml(fmtDate.format(new Date(slot.startsAt)))}
+            </button>
+          `
+            )
+            .join("")}
+        </div>
+        <form class="chat-input" data-form="chat">
+          <input name="message" aria-label="Chat message" placeholder="Tell Ava what you need">
+          <button class="btn primary" type="submit">Send</button>
+        </form>
+      </section>
+    </div>
   `;
 }
 
@@ -510,6 +545,70 @@ function renderBookingForm() {
           ${booking ? `<button class="btn" type="button" data-action="clear-booking-edit">Cancel edit</button>` : ""}
         </div>
       </form>
+    </section>
+  `;
+}
+
+function renderLeadInbox() {
+  if (!isStaff()) return "";
+  const leads = state.dashboard?.leads || [];
+  return `
+    <section class="section-panel">
+      <div class="panel-head">
+        <div>
+          <p class="kicker">Lead filter</p>
+          <h2>Buyer inbox</h2>
+          <p>Sorted by fit so the team can focus on buyers with budget, urgency, finance readiness, and contact details.</p>
+        </div>
+      </div>
+      ${
+        leads.length
+          ? `<div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Fit</th>
+                    <th>Buyer</th>
+                    <th>Search</th>
+                    <th>Readiness</th>
+                    <th>Last message</th>
+                    <th>Stage</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${leads
+                    .map(
+                      (lead) => `
+                    <tr>
+                      <td><span class="lead-score ${leadClass(lead)}">${escapeHtml(leadLabel(lead))}</span></td>
+                      <td>
+                        <strong>${escapeHtml(lead.name || lead.user?.username || "Unknown buyer")}</strong>
+                        <small>${escapeHtml(lead.email || lead.phone || "No contact yet")}</small>
+                      </td>
+                      <td>
+                        ${escapeHtml([lead.propertyType, lead.bedrooms, lead.area && `in ${lead.area}`, lead.budget && `around ${lead.budget}`].filter(Boolean).join(" ") || "Still qualifying")}
+                      </td>
+                      <td>${escapeHtml([lead.timeframe, lead.financing].filter(Boolean).join(" - ") || "Not captured")}</td>
+                      <td>${escapeHtml(lead.lastMessage || "No chat message")}</td>
+                      <td>
+                        <div class="inline-actions">
+                          <select data-lead-stage="${escapeHtml(lead.id)}">
+                            ${["new", "warm", "hot", "nurture", "cold", "booked"]
+                              .map((stage) => `<option value="${stage}" ${stage === lead.stage ? "selected" : ""}>${stage}</option>`)
+                              .join("")}
+                          </select>
+                          <button class="btn small" data-save-lead="${escapeHtml(lead.id)}">Save</button>
+                        </div>
+                      </td>
+                    </tr>
+                  `
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+          : `<div class="empty-state">Qualified buyer leads will appear here after visitors chat with Ava.</div>`
+      }
     </section>
   `;
 }
@@ -740,6 +839,7 @@ function renderSuperAdmin() {
 function renderAdminPortal() {
   if (!isStaff()) return "";
   return `
+    ${renderLeadInbox()}
     ${renderStaffBookings()}
     ${renderSlotForm()}
     ${renderBookingForm()}
@@ -763,9 +863,9 @@ function render() {
       </div>
       <aside class="side-stack">
         ${renderAuthPanel()}
-        ${renderChatPanel()}
       </aside>
     </div>
+    ${renderChatPanel()}
   `;
   const chatLog = document.querySelector("#chatLog");
   if (chatLog) chatLog.scrollTop = chatLog.scrollHeight;
@@ -773,6 +873,16 @@ function render() {
 
 function formData(form) {
   return Object.fromEntries(new FormData(form).entries());
+}
+
+function applyChatResponse(data) {
+  if (data.leadId) {
+    state.leadId = data.leadId;
+    window.localStorage.setItem("estateflowLeadId", data.leadId);
+  }
+  if (data.lead) state.currentLead = data.lead;
+  state.chatSuggestions = data.suggestedSlots || [];
+  state.chatQuickReplies = data.quickReplies || state.chatQuickReplies;
 }
 
 async function handleSubmit(event) {
@@ -800,9 +910,9 @@ async function handleSubmit(event) {
       if (!payload.message.trim()) return;
       state.chat.push({ from: "user", text: payload.message });
       form.reset();
-      const data = await api("/api/chat", { method: "POST", body: payload });
+      const data = await api("/api/chat", { method: "POST", body: { ...payload, leadId: state.leadId } });
       state.chat.push({ from: "bot", text: data.reply });
-      state.chatSuggestions = data.suggestedSlots || [];
+      applyChatResponse(data);
       if (data.booking) await refreshDashboard();
       render();
     }
@@ -856,10 +966,10 @@ async function bookSlot(slotId, fromChat = false) {
   }
   try {
     if (fromChat) {
-      const data = await api("/api/chat", { method: "POST", body: { message: "Book this viewing", slotId } });
+      const data = await api("/api/chat", { method: "POST", body: { message: "Book this viewing", slotId, leadId: state.leadId } });
       state.chat.push({ from: "user", text: "Please book this viewing." });
       state.chat.push({ from: "bot", text: data.reply });
-      state.chatSuggestions = data.suggestedSlots || [];
+      applyChatResponse(data);
       await refreshDashboard();
       showToast("Booking request handled.");
       return;
@@ -886,6 +996,11 @@ async function handleClick(event) {
     await api("/api/logout", { method: "POST", body: {} });
     state.dashboard = await api("/api/session");
     showToast("Signed out.");
+    render();
+    return;
+  }
+  if (action === "toggle-chat") {
+    state.chatOpen = !state.chatOpen;
     render();
     return;
   }
@@ -928,6 +1043,22 @@ async function handleClick(event) {
   const chatSlotButton = event.target.closest("[data-chat-book-slot]");
   if (chatSlotButton) {
     await bookSlot(chatSlotButton.dataset.chatBookSlot, true);
+    return;
+  }
+
+  const chatPromptButton = event.target.closest("[data-chat-prompt]");
+  if (chatPromptButton) {
+    const prompt = chatPromptButton.dataset.chatPrompt;
+    state.chatOpen = true;
+    state.chat.push({ from: "user", text: prompt });
+    try {
+      const data = await api("/api/chat", { method: "POST", body: { message: prompt, leadId: state.leadId } });
+      state.chat.push({ from: "bot", text: data.reply });
+      applyChatResponse(data);
+      render();
+    } catch (error) {
+      showToast(error.message, true);
+    }
     return;
   }
 
@@ -999,6 +1130,20 @@ async function handleClick(event) {
       const data = await api(`/api/admin/users/${encodeURIComponent(userId)}`, { method: "PUT", body: { role } });
       updateDashboard(data.dashboard);
       showToast("Role updated.");
+    } catch (error) {
+      showToast(error.message, true);
+    }
+    return;
+  }
+
+  const saveLeadButton = event.target.closest("[data-save-lead]");
+  if (saveLeadButton) {
+    const leadId = saveLeadButton.dataset.saveLead;
+    const stage = document.querySelector(`[data-lead-stage="${CSS.escape(leadId)}"]`)?.value;
+    try {
+      const data = await api(`/api/admin/leads/${encodeURIComponent(leadId)}`, { method: "PUT", body: { stage } });
+      updateDashboard(data.dashboard);
+      showToast("Lead updated.");
     } catch (error) {
       showToast(error.message, true);
     }
