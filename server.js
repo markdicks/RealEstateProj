@@ -910,7 +910,7 @@ function fallbackLeadReply(lead, message, openSlots) {
   if (uncertain && !lead.bedrooms && !lead.area && !lead.propertyType) {
     return hasSlots
       ? "No stress. We can start broad. Do you want to begin with bedrooms, budget, or just see the next available viewings?"
-      : "No stress. We can start broad. Tell me bedrooms or rough budget first, and I will narrow it down from there.";
+      : "No stress. We can start broad. Tell me bedrooms or rough budget first, and I will shape the search from there.";
   }
 
   if (lead.bedrooms && !lead.propertyType && !lead.area) {
@@ -922,7 +922,7 @@ function fallbackLeadReply(lead, message, openSlots) {
   }
 
   if (lead.area && !lead.propertyType) {
-    return `Got it, ${lead.area}. What kind of place should I focus on there: apartment, townhouse, or house?`;
+    return `Okay, ${lead.area}. What kind of place should I focus on there: apartment, townhouse, or house?`;
   }
 
   if (lead.propertyType && !lead.area) {
