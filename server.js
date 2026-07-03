@@ -761,6 +761,27 @@ function mergeLeadSignals(lead, signals) {
   }
 }
 
+function rememberLeadMessage(lead, from, text) {
+  const cleanText = cleanLeadValue(text, 900);
+  if (!lead || !cleanText) return;
+
+  lead.messages.push({
+    from,
+    text: cleanText,
+    at: nowIso()
+  });
+  lead.messages = lead.messages.slice(-60);
+}
+
+function finishBotReply(lead, payload) {
+  if (payload?.reply) {
+    rememberLeadMessage(lead, "assistant", payload.reply);
+    lead.updatedAt = nowIso();
+    saveDb();
+  }
+  return payload;
+}
+
 function scoreLead(lead) {
   let score = 10;
   if (lead.name) score += 5;
@@ -795,12 +816,7 @@ function upsertLeadFromChat({ leadId, user, message, slotId }) {
   if (slotId) lead.requestedSlotId = slotId;
   if (message) {
     lead.lastMessage = cleanLeadValue(message, 280);
-    lead.messages.push({
-      from: "visitor",
-      text: lead.lastMessage,
-      at: nowIso()
-    });
-    lead.messages = lead.messages.slice(-50);
+    rememberLeadMessage(lead, "visitor", lead.lastMessage);
   }
 
   lead.updatedAt = nowIso();
@@ -903,6 +919,39 @@ function suggestedSlotsForLead(lead, openSlots) {
   return (matchingSlots.length ? matchingSlots : openSlots).slice(0, 4);
 }
 
+function conversationForAI(lead) {
+  return (lead.messages || []).slice(-16).map((message) => ({
+    role: message.from === "assistant" ? "assistant" : "user",
+    text: message.text
+  }));
+}
+
+function propertyDatasetForAI(openSlots) {
+  return db.properties.map((property) => {
+    const relatedSlots = openSlots
+      .filter((slot) => slot.propertyId === property.id)
+      .map((slot) => ({
+        id: slot.id,
+        startsAt: slot.startsAt,
+        endsAt: slot.endsAt,
+        availableCount: slot.availableCount,
+        capacity: slot.capacity
+      }));
+
+    return {
+      id: property.id,
+      title: property.title,
+      address: property.address,
+      price: property.price,
+      summary: property.summary,
+      features: property.features,
+      deposit: property.deposit,
+      status: property.status,
+      openViewingSlots: relatedSlots
+    };
+  });
+}
+
 function fallbackLeadReply(lead, message, openSlots) {
   const uncertain = isUncertainMessage(message);
   const hasSlots = openSlots.length > 0;
@@ -1001,15 +1050,18 @@ async function askOpenAIForLeadReply({ message, user, lead, openSlots, mode = "q
 
   const instructions = [
     "You are Ava, a friendly real estate lead-filtering assistant on a property viewing website.",
-    "Your business goal is to qualify buyers before agents spend time on them.",
-    "Sound human and conversational, but stay concise: 1-3 short sentences.",
-    "Collect missing buyer details naturally: area, property type, bedrooms, budget, timeframe, finance readiness, contact details, and viewing interest.",
+    "Speak like a helpful human assistant, not a form. Answer the buyer's latest question directly first, then ask at most one natural follow-up.",
+    "Use the supplied property dataset and viewing slots as your source of truth. Mention specific matching properties or say when there is no exact match.",
+    "Your business goal is to filter leads: identify real buyers, remove low-intent noise, and surface useful context for agents.",
+    "Collect missing buyer details only when it fits the conversation: area, property type, bedrooms, budget, timeframe, finance readiness, contact details, and viewing interest.",
     "If the buyer says they are unsure, do not repeat the same question; offer easy starting points such as bedrooms, budget, or showing available viewings.",
-    "If the buyer gives partial info, acknowledge it and build from it.",
+    "If the buyer gives partial info, use it. For example, if they ask for 2 bedrooms, talk about 2-bedroom options before asking area or budget.",
+    "If they ask what is available, summarize the closest available properties and viewing slots.",
     "Do not claim a booking is confirmed unless the server context says mode is booking_success.",
     "Deposit payments are coming soon; do not take payments.",
     "Never ask for passwords, ID numbers, card details, or bank details.",
-    "Return only JSON with this shape: {\"reply\":\"...\",\"signals\":{},\"quickReplies\":[],\"shouldShowSlots\":true|false}."
+    "Keep replies concise but warm: usually 1-4 short sentences.",
+    "Return only JSON with this shape: {\"reply\":\"...\",\"signals\":{},\"quickReplies\":[],\"shouldShowSlots\":true|false}. Signals are any lead fields you inferred."
   ].join(" ");
 
   const input = {
@@ -1020,11 +1072,16 @@ async function askOpenAIForLeadReply({ message, user, lead, openSlots, mode = "q
       email: user?.email || ""
     },
     currentLead: publicLead(lead),
+    conversationHistory: conversationForAI(lead),
     latestMessage: String(message || "").slice(0, 1000),
+    propertyDataset: propertyDatasetForAI(openSlots),
     availableViewingSlots: openSlots.map((slot) => ({
       id: slot.id,
+      propertyId: slot.propertyId,
       property: slot.property?.title,
-      area: slot.property?.address,
+      address: slot.property?.address,
+      price: slot.property?.price,
+      features: slot.property?.features,
       startsAt: slot.startsAt,
       availableCount: slot.availableCount
     })),
@@ -1089,13 +1146,13 @@ async function botReply(message, user, options = {}) {
 
   if (slotId) {
     if (!user) {
-      return {
+      return finishBotReply(lead, {
         reply: `I can hold that viewing once you sign in. ${missingQuestion || "You look ready for an agent to follow up."}`,
         leadId: lead.id,
         lead: leadPayload,
         quickReplies: quickRepliesForLead(lead),
         suggestedSlots: slotsForCurrentLead()
-      };
+      });
     }
     try {
       const booking = createBooking({ userId: user.id, slotId, notes: `Chat-qualified lead: ${leadSummary(lead)}`, createdBy: "chatbot" });
@@ -1104,22 +1161,22 @@ async function botReply(message, user, options = {}) {
       lead.updatedAt = nowIso();
       scoreLead(lead);
       saveDb();
-      return {
+      return finishBotReply(lead, {
         reply: `Done, I booked that viewing for you. I have you marked as a ${lead.qualification.toLowerCase()} match, so the team can focus on the right follow-up instead of guessing.`,
         leadId: lead.id,
         lead: publicLead(lead),
         booking: enrichBooking(booking),
         quickReplies: quickRepliesForLead(lead),
         suggestedSlots: slotsForCurrentLead().filter((slot) => slot.id !== slotId)
-      };
+      });
     } catch (error) {
-      return {
+      return finishBotReply(lead, {
         reply: `${error.message} ${missingQuestion || "I can show you another slot if you want."}`,
         leadId: lead.id,
         lead: leadPayload,
         quickReplies: quickRepliesForLead(lead),
         suggestedSlots: slotsForCurrentLead()
-      };
+      });
     }
   }
 
@@ -1134,13 +1191,13 @@ async function botReply(message, user, options = {}) {
       leadPayload = publicLead(lead);
     }
 
-    return {
+    return finishBotReply(lead, {
       reply: ai?.reply || `Deposit payments are still coming soon. For now I can qualify the buyer, capture contact details, and help book a viewing. ${missingQuestion || "You have given me enough to suggest a viewing."}`,
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: ai?.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
       suggestedSlots: ai?.shouldShowSlots === false ? [] : slotsForCurrentLead()
-    };
+    });
   }
 
   if (text.includes("book") || text.includes("view") || text.includes("slot") || text.includes("time")) {
@@ -1154,7 +1211,7 @@ async function botReply(message, user, options = {}) {
       leadPayload = publicLead(lead);
     }
 
-    return {
+    return finishBotReply(lead, {
       reply: ai?.reply || (openSlots.length
         ? `${missingQuestion ? `${missingQuestion} ` : ""}I found open viewing times below. Each slot can take up to 3 people.`
         : `${missingQuestion || "I have your details."} There are no open viewing slots right now, so an agent should add more from the admin portal.`),
@@ -1162,17 +1219,17 @@ async function botReply(message, user, options = {}) {
       lead: leadPayload,
       quickReplies: ai?.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
       suggestedSlots: slotsForCurrentLead()
-    };
+    });
   }
 
   if (text.includes("admin") || text.includes("manager")) {
-    return {
+    return finishBotReply(lead, {
       reply: "Admins and managers can now see a lead inbox with fit score, budget, timeframe, finance readiness, and the last thing the buyer said.",
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: quickRepliesForLead(lead),
       suggestedSlots: slotsForCurrentLead()
-    };
+    });
   }
 
   const ai = await askOpenAIForLeadReply({ message, user, lead, openSlots });
@@ -1186,32 +1243,32 @@ async function botReply(message, user, options = {}) {
   }
 
   if (ai?.reply) {
-    return {
+    return finishBotReply(lead, {
       reply: ai.reply,
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: ai.quickReplies?.length ? ai.quickReplies : quickRepliesForLead(lead),
       suggestedSlots: ai.shouldShowSlots ? slotsForCurrentLead() : []
-    };
+    });
   }
 
   if (missingQuestion) {
-    return {
+    return finishBotReply(lead, {
       reply: fallbackLeadReply(lead, message, openSlots),
       leadId: lead.id,
       lead: leadPayload,
       quickReplies: quickRepliesForLead(lead),
       suggestedSlots: slotsForCurrentLead()
-    };
+    });
   }
 
-  return {
+  return finishBotReply(lead, {
     reply: `Nice, I have enough to treat this as a ${lead.qualification.toLowerCase()} lead: ${leadSummary(lead)}. Pick a viewing time and I will attach the context for the agent.`,
     leadId: lead.id,
     lead: leadPayload,
     quickReplies: quickRepliesForLead(lead),
     suggestedSlots: slotsForCurrentLead()
-  };
+  });
 }
 
 async function handleApi(req, res, url) {
